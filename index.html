@@ -1581,6 +1581,7 @@
       const clients = Array.isArray(state.clients) ? state.clients : [];
       const withPhone = clients.filter(c => String(c.phone || '').trim().length > 0).length;
       const pendingCreditUsd = (state.credits || []).reduce((acc, cr) => {
+        if (cr.voided) return acc;
         const bal = Math.max(0, Number(cr.totalUsd || 0) - Number(cr.paidUsd || 0));
         return acc + bal;
       }, 0);
@@ -1601,7 +1602,7 @@
         const k = normalizeKey(c.name);
         const salesCount = (state.sales || []).filter(s => normalizeKey(s.clientName) === k).length;
         const creditBal = (state.credits || [])
-          .filter(cr => normalizeKey(cr.clientName) === k)
+          .filter(cr => !cr.voided && normalizeKey(cr.clientName) === k)
           .reduce((a, cr) => a + Math.max(0, Number(cr.totalUsd || 0) - Number(cr.paidUsd || 0)), 0);
 
         return `
@@ -1669,7 +1670,7 @@
       const rows = (state.clients || []).map(c => {
         const k = normalizeKey(c.name);
         const creditBal = (state.credits || [])
-          .filter(cr => normalizeKey(cr.clientName) === k)
+          .filter(cr => !cr.voided && normalizeKey(cr.clientName) === k)
           .reduce((a, cr) => a + Math.max(0, Number(cr.totalUsd || 0) - Number(cr.paidUsd || 0)), 0);
         return {
           Cliente: c.name,
@@ -2051,12 +2052,13 @@
     function buildInvoicePayload(doc) {
       const b = state.businessInfo || {};
       const isCredit = doc.type === 'CREDITO' || doc.isCreditDoc === true;
+      const isVoided = Boolean(doc.voided);
       const invoiceNo = formatInvoice8(doc.invoiceNumber || doc.id);
       const totalUsd = Number(doc.totalUsd || 0);
       const subtotalUsd = Number(doc.subtotalUsd ?? totalUsd);
       const discountUsd = Number(doc.discountUsd ?? (subtotalUsd - totalUsd));
       const paidUsd = Number(doc.paidUsd || 0);
-      const balanceUsd = Math.max(0, totalUsd - paidUsd);
+      const balanceUsd = isVoided ? 0 : Math.max(0, totalUsd - paidUsd);
       const rate = Number(doc.rate || activeRate());
       const rateLabel = rateModeLabel(doc.rateMode || posRateMode);
       const totalBs = isCredit ? null : (Number(doc.totalBs) > 0 ? Number(doc.totalBs) : totalUsd * rate);
@@ -2085,7 +2087,9 @@
         clientName: doc.clientName || 'Cliente Mostrador',
         clientPhone: doc.clientPhone || '',
         isCredit,
-        conditionLabel: isCredit ? (balanceUsd <= 0.01 ? 'CRÉDITO (PAGADO)' : 'CRÉDITO') : `CONTADO (${doc.method || 'Contado'})`,
+        isVoided,
+        voidReason: doc.voidReason || '',
+        conditionLabel: isCredit ? (isVoided ? 'CRÉDITO (ANULADO / DEVUELTO)' : (balanceUsd <= 0.01 ? 'CRÉDITO (PAGADO)' : 'CRÉDITO')) : `CONTADO (${doc.method || 'Contado'})`,
         days: Number(doc.days || 15),
         items,
         subtotalUsd,
@@ -2312,7 +2316,7 @@
         ctx.textAlign = 'left';
         ctx.fillStyle = '#6B7280';
         ctx.font = 'italic 12px sans-serif';
-        ctx.fillText(p.balanceUsd <= 0.01 ? 'Crédito cancelado en su totalidad' : 'Bs: a tasa del día al abonar', boxX + 16, sy);
+        ctx.fillText(p.isVoided ? 'Operación anulada / devuelta' : (p.balanceUsd <= 0.01 ? 'Crédito cancelado en su totalidad' : 'Bs: a tasa del día al abonar'), boxX + 16, sy);
       }
 
       drawRoundRect(ctx, margin, y, innerW - boxW - 16, summaryH, 12);
@@ -2371,7 +2375,7 @@
           `*Total USD:* $${fmtNum(p.totalUsd)}`,
           `*Abonado USD:* $${fmtNum(p.paidUsd)}`,
           `*Saldo pendiente USD:* $${fmtNum(p.balanceUsd)}`,
-          p.balanceUsd > 0.01 ? `_Bs: a la tasa del día al momento de abonar._` : `_Cuenta saldada._`
+          p.isVoided ? `_Comprobante ANULADO / DEVUELTO (${p.voidReason || 'Sin saldo pendiente'})._` : (p.balanceUsd > 0.01 ? `_Bs: a la tasa del día al momento de abonar._` : `_Cuenta saldada._`)
         ].join('\n');
       } else {
         totalsBlock = [
@@ -2744,7 +2748,7 @@
       document.getElementById('sidebarEur').textContent = fmtNum(getRateByKey('EUR')) + ' Bs';
       document.getElementById('sidebarManual').textContent = fmtNum(getRateByKey('MANUAL')) + ' Bs';
 
-      const pendingCredits = (state.credits || []).filter(c => (Number(c.totalUsd) - Number(c.paidUsd)) > 0.01).length;
+      const pendingCredits = (state.credits || []).filter(c => !c.voided && (Number(c.totalUsd) - Number(c.paidUsd)) > 0.01).length;
       document.getElementById('creditCountBadge').textContent = pendingCredits;
       document.getElementById('lockIconInv').textContent = isUnlocked ? '🔓' : '🔒';
       document.getElementById('lockIconCred').textContent = isUnlocked ? '🔓' : '🔒';
@@ -3304,10 +3308,13 @@
             (c.invoiceNumber && s.invoiceNumber && formatInvoice8(c.invoiceNumber) === formatInvoice8(s.invoiceNumber)) ||
             (normalizeKey(c.clientName) === normalizeKey(s.clientName) && Math.abs(Number(c.totalUsd || 0) - Number(s.totalUsd || 0)) < 0.01)
           );
-          const isPaid = linkedCredit && (Number(linkedCredit.totalUsd || 0) - Number(linkedCredit.paidUsd || 0)) <= 0.01;
-          badgeHtml = isPaid
-            ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-[#0ECB81]/20 text-[#0ECB81] font-bold">CRÉDITO • PAGADO</span>`
-            : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-[#FCD535]/20 text-[#FCD535]">CREDITO</span>`;
+          const isVoided = linkedCredit && Boolean(linkedCredit.voided);
+          const isPaid = linkedCredit && !isVoided && (Number(linkedCredit.totalUsd || 0) - Number(linkedCredit.paidUsd || 0)) <= 0.01;
+          badgeHtml = isVoided
+            ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-[#F6465D]/20 text-[#F6465D] font-bold">CRÉDITO • ANULADO</span>`
+            : (isPaid
+                ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-[#0ECB81]/20 text-[#0ECB81] font-bold">CRÉDITO • PAGADO</span>`
+                : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-[#FCD535]/20 text-[#FCD535]">CREDITO</span>`);
         }
 
         return `
@@ -3392,7 +3399,7 @@
       const invAvailCost = state.products.filter(p => p.status === 'Disponible').reduce((a, p) => a + Number(p.stock || 0) * Number(p.costUsd || 0), 0);
       const invTransitCost = state.products.filter(p => p.status === 'En Tránsito').reduce((a, p) => a + Number(p.stock || 0) * Number(p.costUsd || 0), 0);
       const invRetail = state.products.reduce((a, p) => a + Number(p.stock || 0) * Number(p.pvpUsd || 0), 0);
-      const receivables = state.credits.reduce((a, c) => a + Math.max(0, Number(c.totalUsd) - Number(c.paidUsd)), 0);
+      const receivables = state.credits.reduce((a, c) => c.voided ? a : a + Math.max(0, Number(c.totalUsd) - Number(c.paidUsd)), 0);
       const loanInit = state.movements.filter(m => m.type === 'CAPITAL').reduce((a, m) => a + Number(m.amountUsd || 0), 0);
       const loanPaid = state.movements.filter(m => m.type === 'ABONO_PRESTAMO').reduce((a, m) => a + Number(m.amountUsd || 0), 0);
 
@@ -4242,9 +4249,9 @@
 
     function renderCredits() {
       const credits = state.credits || [];
-      const activeDebtors = credits.filter(c => (Number(c.totalUsd) - Number(c.paidUsd)) > 0.01);
-      const totalGranted = credits.reduce((a, c) => a + Number(c.totalUsd || 0), 0);
-      const totalPending = credits.reduce((a, c) => a + Math.max(0, Number(c.totalUsd || 0) - Number(c.paidUsd || 0)), 0);
+      const activeDebtors = credits.filter(c => !c.voided && (Number(c.totalUsd) - Number(c.paidUsd)) > 0.01);
+      const totalGranted = credits.reduce((a, c) => c.voided ? a : a + Number(c.totalUsd || 0), 0);
+      const totalPending = credits.reduce((a, c) => c.voided ? a : a + Math.max(0, Number(c.totalUsd || 0) - Number(c.paidUsd || 0)), 0);
       const defaultRate = activeRate();
 
       document.getElementById('debtorsCountLabel').textContent = `${activeDebtors.length} ${activeDebtors.length === 1 ? 'deudor' : 'deudores'}`;
@@ -4256,19 +4263,23 @@
         printBody.innerHTML = '<tr><td colspan="9" class="py-4 text-center text-[#848E9C]">No hay créditos registrados.</td></tr>';
       } else {
         printBody.innerHTML = credits.map(c => {
-          const balance = Math.max(0, Number(c.totalUsd) - Number(c.paidUsd));
+          const isVoided = Boolean(c.voided);
+          const balance = isVoided ? 0 : Math.max(0, Number(c.totalUsd) - Number(c.paidUsd));
           const age = getCreditAgeInfo(c);
+          const statusCell = isVoided
+            ? 'ANULADO / DEVUELTO'
+            : (age.isPaid ? 'PAGADO' : (age.isOverdue ? 'VENCIDO ⚠️' : 'PENDIENTE'));
           return `
-            <tr>
+            <tr class="${isVoided ? 'opacity-60' : ''}">
               <td class="py-2 px-2 text-[#848E9C]">${age.saleDateStr}</td>
               <td class="py-2 px-2 font-bold text-white">${c.clientName}</td>
               <td class="py-2 px-2 text-[#848E9C]">${c.clientPhone || '—'}</td>
-              <td class="py-2 px-2 text-[#848E9C]">${c.itemsSummary}</td>
-              <td class="py-2 px-2 text-white">${age.statusLabel}</td>
+              <td class="py-2 px-2 text-[#848E9C]">${c.itemsSummary}${isVoided && c.voidReason ? ` (${c.voidReason})` : ''}</td>
+              <td class="py-2 px-2 text-white">${isVoided ? 'Anulado' : age.statusLabel}</td>
               <td class="py-2 px-2">$ ${fmtNum(c.totalUsd)}</td>
-              <td class="py-2 px-2 text-[#0ECB81]">$ ${fmtNum(c.paidUsd)}</td>
-              <td class="py-2 px-2 font-black ${age.isPaid ? 'text-[#0ECB81]' : 'text-[#F6465D]'}">$ ${fmtNum(balance)}</td>
-              <td class="py-2 px-2 font-bold">${age.isPaid ? 'PAGADO' : (age.isOverdue ? 'VENCIDO ⚠️' : 'PENDIENTE')}</td>
+              <td class="py-2 px-2 text-[#0ECB81]">$ ${fmtNum(isVoided ? 0 : c.paidUsd)}</td>
+              <td class="py-2 px-2 font-black ${isVoided ? 'text-[#848E9C]' : (age.isPaid ? 'text-[#0ECB81]' : 'text-[#F6465D]')}">$ ${fmtNum(balance)}</td>
+              <td class="py-2 px-2 font-bold ${isVoided ? 'text-[#F6465D]' : ''}">${statusCell}</td>
             </tr>
           `;
         }).join('');
@@ -4281,39 +4292,46 @@
       }
 
       box.innerHTML = credits.map(c => {
-        const balance = Math.max(0, Number(c.totalUsd) - Number(c.paidUsd));
+        const isVoided = Boolean(c.voided);
+        const balance = isVoided ? 0 : Math.max(0, Number(c.totalUsd) - Number(c.paidUsd));
         const age = getCreditAgeInfo(c);
-        const badgeClass = age.isPaid
-          ? 'bg-[#0ECB81]/20 text-[#0ECB81]'
-          : (age.isOverdue ? 'bg-[#F6465D]/25 text-[#F6465D] border border-[#F6465D]/40' : 'bg-[#FCD535]/20 text-[#FCD535]');
-        const badgeText = age.isPaid
-          ? 'PAGADO'
-          : (age.isOverdue ? `VENCIDO (${age.elapsedDays}/${age.termDays}d)` : `PENDIENTE • Día ${age.elapsedDays}/${age.termDays}`);
+        const badgeClass = isVoided
+          ? 'bg-[#F6465D]/20 text-[#F6465D] border border-[#F6465D]/40'
+          : (age.isPaid
+              ? 'bg-[#0ECB81]/20 text-[#0ECB81]'
+              : (age.isOverdue ? 'bg-[#F6465D]/25 text-[#F6465D] border border-[#F6465D]/40' : 'bg-[#FCD535]/20 text-[#FCD535]'));
+        const badgeText = isVoided
+          ? 'ANULADO / DEVUELTO'
+          : (age.isPaid
+              ? 'PAGADO'
+              : (age.isOverdue ? `VENCIDO (${age.elapsedDays}/${age.termDays}d)` : `PENDIENTE • Día ${age.elapsedDays}/${age.termDays}`));
 
         return `
-          <div class="card p-4 space-y-2.5 ${age.isOverdue ? 'border-[#F6465D]/50' : ''}">
+          <div class="card p-4 space-y-2.5 ${isVoided ? 'border-[#F6465D]/40 opacity-85' : (age.isOverdue ? 'border-[#F6465D]/50' : '')}">
             <div class="flex justify-between items-start gap-2">
               <div>
                 <div class="font-bold text-sm text-white">${c.clientName} ${c.invoiceNumber ? `<span class="font-mono text-[11px] text-[#FCD535]">#${formatInvoice8(c.invoiceNumber)}</span>` : ''}</div>
-                <div class="text-[11px] text-[#848E9C]">Venta: <b class="text-[#EAECEF]">${age.saleDateStr}</b> • ${age.isPaid ? 'Completado' : (age.isOverdue ? `Pasado por ${age.elapsedDays - age.termDays}d` : `Quedan ${age.daysLeft}d de ${age.termDays}d`)}</div>
+                <div class="text-[11px] text-[#848E9C]">Venta: <b class="text-[#EAECEF]">${age.saleDateStr}</b> • ${isVoided ? 'Sin saldo pendiente' : (age.isPaid ? 'Completado' : (age.isOverdue ? `Pasado por ${age.elapsedDays - age.termDays}d` : `Quedan ${age.daysLeft}d de ${age.termDays}d`))}</div>
                 <div class="text-[11px] text-[#848E9C]">${c.itemsSummary}</div>
+                ${isVoided ? `<div class="text-[11px] text-[#F6465D] font-semibold mt-0.5">Motivo: ${c.voidReason || 'Anulado / Devuelto'}</div>` : ''}
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
-                <button type="button" onclick="adjustCreditDays('${c.id}')" title="Cambiar días de plazo (predeterminado 15)" class="px-2 py-0.5 rounded bg-[#2B3139] text-[10px] font-bold text-[#FCD535]">📅 ${age.termDays}d</button>
+                ${!isVoided ? `<button type="button" onclick="adjustCreditDays('${c.id}')" title="Cambiar días de plazo (predeterminado 15)" class="px-2 py-0.5 rounded bg-[#2B3139] text-[10px] font-bold text-[#FCD535]">📅 ${age.termDays}d</button>` : ''}
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold ${badgeClass}">${badgeText}</span>
               </div>
             </div>
             <div class="flex justify-between text-xs border-t border-[#2B3139] pt-2">
               <span>Total: <b>$ ${fmtNum(c.totalUsd)}</b></span>
-              <span>Abonado: <b class="text-[#0ECB81]">$ ${fmtNum(c.paidUsd)}</b></span>
-              <span>Resta: <b class="text-[#FCD535]">$ ${fmtNum(balance)}</b></span>
+              <span>Abonado: <b class="text-[#0ECB81]">$ ${fmtNum(isVoided ? 0 : c.paidUsd)}</b></span>
+              <span>Resta: <b class="${isVoided ? 'text-[#848E9C]' : 'text-[#FCD535]'}">$ ${fmtNum(balance)}</b></span>
             </div>
-            <div class="flex gap-2 items-center pt-1">
-              <input type="tel" id="phone-${c.id}" value="${c.clientPhone || ''}" placeholder="WhatsApp cliente (ej: 0414...)" class="input-dark flex-1 text-xs" />
+            <div class="flex flex-wrap gap-1.5 items-center pt-1">
+              <input type="tel" id="phone-${c.id}" value="${c.clientPhone || ''}" placeholder="WhatsApp cliente (ej: 0414...)" class="input-dark flex-1 min-w-[130px] text-xs" />
               <button type="button" onclick="saveCreditPhone('${c.id}')" class="px-2.5 py-2 rounded-lg bg-[#2B3139] text-white text-xs font-semibold">Guardar Tel.</button>
-              <button type="button" onclick="sendCreditWhatsApp('${c.id}')" class="btn-green px-3 py-2 text-xs">🧾 Factura / WA</button>
+              <button type="button" onclick="sendCreditWhatsApp('${c.id}')" class="btn-green px-2.5 py-2 text-xs">🧾 Factura / WA</button>
+              ${!isVoided ? `<button type="button" onclick="voidOrReturnCredit('${c.id}')" title="Anular crédito o registrar devolución de mercancía" class="btn-red px-2.5 py-2 text-xs">↩ Anular</button>` : ''}
             </div>
-            ${balance > 0.01 ? `
+            ${!isVoided && balance > 0.01 ? `
               <div class="bg-[#0B0E11] p-2.5 rounded-xl border border-[#2B3139] space-y-2 pt-2">
                 <div class="grid grid-cols-2 gap-1.5">
                   <select id="abonoCurr-${c.id}" onchange="toggleAbonoRateField('${c.id}')" class="input-dark py-1.5 px-2 text-xs font-bold text-[#FCD535]">
@@ -4341,6 +4359,63 @@
           </div>
         `;
       }).join('');
+    }
+
+    function voidOrReturnCredit(creditId) {
+      const cred = (state.credits || []).find(c => c.id === creditId);
+      if (!cred) return;
+      if (cred.voided) {
+        alert('Este crédito ya figura como ANULADO / DEVUELTO.');
+        return;
+      }
+
+      const reason = prompt(
+        `¿Anular o registrar devolución del crédito de ${cred.clientName} ($ ${fmtNum(cred.totalUsd)})?\n\n• Dejará el saldo pendiente en $ 0,00 y mantendrá el registro marcado como ANULADO / DEVUELTO.\n• Reintegrará los productos al stock del inventario.\n• Excluirá la venta y abonos de la caja y reportes.\n\nEscribe el motivo (ej: Devolución de producto o Error de carga):`,
+        'Devolución de mercancía'
+      );
+      if (reason === null) return;
+
+      const cleanReason = String(reason).trim() || 'Anulado / Devuelto';
+      const targetInv = cred.invoiceNumber ? formatInvoice8(cred.invoiceNumber) : '';
+      const credDay = String(cred.date || '').slice(0, 10);
+
+      const saleIdx = (state.sales || []).findIndex(s => {
+        const sameInv = targetInv && s.invoiceNumber && formatInvoice8(s.invoiceNumber) === targetInv;
+        const sameMatch =
+          s.type === 'CREDITO' &&
+          normalizeKey(s.clientName) === normalizeKey(cred.clientName) &&
+          Math.abs(Number(s.totalUsd || 0) - Number(cred.totalUsd || 0)) < 0.01 &&
+          String(s.date || '').slice(0, 10) === credDay;
+        return sameInv || sameMatch;
+      });
+
+      if (saleIdx >= 0) {
+        const saleObj = state.sales[saleIdx];
+        if (Array.isArray(saleObj.items)) {
+          saleObj.items.forEach(item => {
+            const prod = (state.products || []).find(p => p.id === item.id);
+            if (prod) {
+              prod.stock = Number(prod.stock || 0) + Number(item.qty || 1);
+            }
+          });
+        }
+        state.sales.splice(saleIdx, 1);
+      }
+
+      state.creditPayments = (state.creditPayments || []).filter(p => {
+        const sameCred = p.creditId === cred.id;
+        const sameInv = targetInv && p.invoiceNumber && formatInvoice8(p.invoiceNumber) === targetInv;
+        return !sameCred && !sameInv;
+      });
+
+      cred.voided = true;
+      cred.voidReason = cleanReason;
+      cred.voidedAt = new Date().toISOString();
+      cred.paidUsd = Number(cred.totalUsd || 0);
+
+      saveLocal();
+      renderAll();
+      alert(`Crédito de ${cred.clientName} marcado como ANULADO / DEVUELTO (${cleanReason}). Stock y caja actualizados.`);
     }
 
     function toggleAbonoRateField(id) {
